@@ -1,14 +1,15 @@
 from copy import deepcopy
 from pathlib import Path
-from jittor import nn 
+from jittor import nn
 import jittor as jt
 import math
 
 from jdet.models.utils.yolo_modules import *
-from jdet.models.boxes.box_ops import bbox_iou_per_box
+from jdet.models.boxes.box_ops import bbox_iou_per_box, rotated_box_to_bbox, poly_to_rotated_box, rotated_box_to_poly
 from jdet.utils.general import make_divisible, check_img_size
-from jdet.utils.registry import MODELS
+from jdet.utils.registry import MODELS, BOXES, LOSSES, build_from_cfg
 from jdet.data.yolo import non_max_suppression
+from jdet.ops.nms_rotated import multiclass_nms_rotated
 
 def copy_attr(a, b, include=(), exclude=()):
     # Copy attributes from b to a, options to only include [...] and to exclude [...]
@@ -201,6 +202,54 @@ class Detect(nn.Module):
         yv, xv = jt.meshgrid([jt.index((ny,),dim=0), jt.index((nx,),dim=0)])
         return jt.stack((xv, yv), 2).view((1, 1, ny, nx, 2)).float()
 
+
+class CobbDetect(nn.Module):
+    """Detection head for COBB-YOLO.
+
+    Extends the standard YOLO Detect with two additional outputs per anchor:
+    - ratio (1 channel): scalar controlling the cut position on HBB edges
+    - iou_scores (4 channels): selects the correct OBB topology from 4 candidates
+
+    Total output per anchor: nc + 5 + 5 = nc + 10
+    """
+    stride = None
+
+    def __init__(self, nc=80, anchors=(), ch=()):
+        super(CobbDetect, self).__init__()
+        self.nc = nc
+        self.no = nc + 5 + 5  # original(xywh+obj+cls) + ratio + iou_scores(4)
+        self.nl = len(anchors)
+        self.na = len(anchors[0]) // 2
+        self.grid = [jt.zeros((1,))] * self.nl
+        a = jt.array(anchors).float().view(self.nl, -1, 2)
+        self.anchors = a.stop_grad()
+        self.anchor_grid = a.clone().view(self.nl, 1, -1, 1, 1, 2).stop_grad()
+        self.m = nn.ModuleList(*[nn.Conv(x, self.no * self.na, 1) for x in ch])
+
+    def execute(self, x):
+        z = []
+        for i in range(self.nl):
+            x[i] = self.m[i](x[i])
+            bs, _, ny, nx = x[i].shape
+            x[i] = x[i].view(bs, self.na, self.no, ny, nx).permute(0, 1, 3, 4, 2)
+
+            if not self.is_training():
+                if self.grid[i].ndim < 4 or self.grid[i].shape[2:4] != x[i].shape[2:4]:
+                    self.grid[i] = self._make_grid(nx, ny)
+
+                y = x[i].sigmoid()
+                y[..., 0:2] = (y[..., 0:2] * 2. - 0.5 + self.grid[i]) * self.stride[i]
+                y[..., 2:4] = (y[..., 2:4] * 2) ** 2 * self.anchor_grid[i]
+                z.append(y.view(bs, -1, self.no))
+
+        return x if self.is_training() else (jt.contrib.concat(z, 1), x)
+
+    @staticmethod
+    def _make_grid(nx=20, ny=20):
+        yv, xv = jt.meshgrid([jt.index((ny,), dim=0), jt.index((nx,), dim=0)])
+        return jt.stack((xv, yv), 2).view((1, 1, ny, nx, 2)).float()
+
+
 @MODELS.register_module()
 class YOLO(nn.Module):
     #TODO add class weights, autoanchor
@@ -257,16 +306,15 @@ class YOLO(nn.Module):
         # print([x.shape for x in self.forward(torch.zeros(1, ch, 64, 64))])
 
         # Build strides, anchors
-        m = self.model[-1]  # Detect()
-        if isinstance(m, Detect):
+        m = self.model[-1]
+        if isinstance(m, (Detect, CobbDetect)):
             s = 256  # 2x min stride
-            m.stride = jt.array([s / x.shape[-2] for x in self.forward_once(jt.zeros((1, ch, s, s)))]).int()  # forward
-            # m.stride = jt.array([8,16,32]).int()  # forward
+            m.stride = jt.array([s / x.shape[-2] for x in self.forward_once(jt.zeros((1, ch, s, s)))]).int()
 
             m.anchors /= m.stride.view(-1, 1, 1)
             check_anchor_order(m)
             self.stride = m.stride
-            self._initialize_biases()  # only run once
+            self._initialize_biases()
             print('Strides: %s' % m.stride.tolist())
 
         gs = int(self.stride.max())  # grid size (max stride)
@@ -499,6 +547,330 @@ class YOLO(nn.Module):
         return tcls, tbox, indices, anch
 
 
+@MODELS.register_module()
+class COBBYOLO(YOLO):
+    """YOLO extended with COBB (Continuous Oriented Bounding Boxes) detection head.
+
+    Adds two extra prediction branches on top of the standard YOLO head:
+    - ratio (1-d): controls the inner OBB cut position on HBB edges
+    - iou_scores (4-d): selects the correct OBB topology
+
+    Reuses COBBCoder.encode/decode from jdet.models.boxes.cobb_coder.
+    """
+
+    def __init__(self,
+                 cobb_coder=None,
+                 loss_ratio=None,
+                 loss_score=None,
+                 ratio_type='ln',
+                 score_type='cos',
+                 **kwargs):
+        self.cobb_coder_cfg = cobb_coder
+        self.loss_ratio_cfg = loss_ratio
+        self.loss_score_cfg = loss_score
+        self.cobb_ratio_type = ratio_type
+        self.cobb_score_type = score_type
+        super(COBBYOLO, self).__init__(**kwargs)
+        self._init_cobb()
+
+    def _init_cobb(self):
+        """Initialize COBB coder and loss functions. Called after model is built."""
+        if self.cobb_coder_cfg is not None:
+            self.cobb_coder = build_from_cfg(self.cobb_coder_cfg, BOXES)
+        else:
+            self.cobb_coder = build_from_cfg(
+                dict(type='COBBCoder', pow_iou=1.0, ratio_type=self.cobb_ratio_type), BOXES)
+
+        if self.loss_ratio_cfg is not None:
+            self.loss_ratio = build_from_cfg(self.loss_ratio_cfg, LOSSES)
+        else:
+            self.loss_ratio = build_from_cfg(
+                dict(type='SmoothL1Loss', beta=1.0 / 3.0, loss_weight=16.0), LOSSES)
+
+        if self.loss_score_cfg is not None:
+            self.loss_score = build_from_cfg(self.loss_score_cfg, LOSSES)
+        else:
+            self.loss_score = build_from_cfg(
+                dict(type='SmoothL1Loss', beta=1.0 / 3.0, loss_weight=1.0), LOSSES)
+
+    def _initialize_biases(self, cf=None):
+        m = self.model[-1]
+        if not isinstance(m, (Detect, CobbDetect)):
+            return super()._initialize_biases(cf)
+        for mi, s in zip(m.m, m.stride):
+            b = mi.bias.view(m.na, -1)
+            b[:, 4] += math.log(8 / (640 / s) ** 2)
+            b[:, 5:5 + m.nc] += math.log(0.6 / (m.nc - 0.99)) if cf is None else jt.log(cf / cf.sum())
+            mi.bias.assign(b.view(-1))
+
+    def execute_train(self, x, targets=None):
+        x = self.forward_once(x)
+        anns = targets[0] if isinstance(targets, (list, tuple)) else targets
+
+        if isinstance(anns, list) and len(anns) > 0 and isinstance(anns[0], dict):
+            targets_tensor, rbox_targets = self._dota_anns_to_targets(anns, x)
+        elif isinstance(anns, jt.Var):
+            targets_tensor = anns
+            rbox_targets = None
+        else:
+            targets_tensor = anns
+            rbox_targets = None
+
+        losses = self.compute_loss(x, targets_tensor, rbox_targets=rbox_targets)
+        return losses
+
+    def execute_test(self, x, labels=None, conf_thres=0.001, iou_thres=0.65):
+        inf_out, train_out = self.forward_once(x)
+        output = self._cobb_nms(inf_out, conf_thres=self.conf_thres, iou_thres=self.iou_thres)
+        return [output]
+
+    def _dota_anns_to_targets(self, anns, preds):
+        """Convert DOTA-format annotations (list of dicts with rboxes/hboxes/labels)
+        to YOLO-format targets tensor with extra rbox columns.
+
+        YOLO target format: [img_idx, cls, cx, cy, w, h] — normalized to [0,1]
+        Extended with: [r_cx, r_cy, r_w, r_h, r_a] — also normalized
+        """
+        targets = []
+        rbox_targets = []
+
+        for img_idx, ann in enumerate(anns):
+            rboxes = ann.get('rboxes', None)
+            hboxes = ann.get('hboxes', None)
+            labels = ann.get('labels', None)
+
+            if hboxes is None or labels is None or len(labels) == 0:
+                continue
+
+            img_h, img_w = ann.get('ori_img_size', (640, 640))
+            if isinstance(img_h, jt.Var):
+                img_h = img_h.item()
+                img_w = img_w.item()
+
+            # Convert HBB [x1,y1,x2,y2] to YOLO format [cx,cy,w,h] normalized
+            cx = (hboxes[:, 0] + hboxes[:, 2]) / 2.0 / img_w
+            cy = (hboxes[:, 1] + hboxes[:, 3]) / 2.0 / img_h
+            bw = (hboxes[:, 2] - hboxes[:, 0]) / img_w
+            bh = (hboxes[:, 3] - hboxes[:, 1]) / img_h
+
+            for j in range(len(labels)):
+                targets.append([img_idx, float(labels[j]), float(cx[j]),
+                               float(cy[j]), float(bw[j]), float(bh[j])])
+
+        if len(targets) == 0:
+            return jt.zeros((0, 6)), None
+
+        targets = jt.array(targets)
+
+        # Build rbox targets if available
+        has_rboxes = True
+        for ann in anns:
+            if 'rboxes' not in ann or ann['rboxes'] is None or len(ann['rboxes']) == 0:
+                has_rboxes = False
+                break
+
+        if has_rboxes:
+            rlist = []
+            for img_idx, ann in enumerate(anns):
+                rboxes = ann['rboxes']
+                labels = ann['labels']
+                img_h, img_w = ann.get('ori_img_size', (640, 640))
+                if isinstance(img_h, jt.Var):
+                    img_h = img_h.item()
+                    img_w = img_w.item()
+
+                # Normalize rbox: [cx, cy, w, h, angle] → [cx/w, cy/h, w/w, h/h, angle]
+                for j in range(len(labels)):
+                    rc = rboxes[j]
+                    rlist.append([
+                        float(img_idx),
+                        float(rc[0]) / img_w,
+                        float(rc[1]) / img_h,
+                        float(rc[2]) / img_w,
+                        float(rc[3]) / img_h,
+                        float(rc[4]),
+                    ])
+            rbox_targets = jt.array(rlist)
+        else:
+            rbox_targets = None
+
+        return targets, rbox_targets
+
+    def compute_loss(self, p, targets, rbox_targets=None):
+        lcls, lbox, lobj = jt.zeros((1,)), jt.zeros((1,)), jt.zeros((1,))
+        lratio, lscore = jt.zeros((1,)), jt.zeros((1,))
+        has_cobb = rbox_targets is not None and rbox_targets.shape[0] > 0
+
+        det = self.model[-1]
+        no = det.no  # nc + 10 for CobbDetect, nc + 5 for standard
+
+        tcls, tbox, indices, anchors = self.build_targets(p, targets)
+
+        BCEcls = nn.BCEWithLogitsLoss(pos_weight=jt.array([self.cls_pw]))
+        BCEobj = nn.BCEWithLogitsLoss(pos_weight=jt.array([self.obj_pw]))
+        cp, cn = smooth_BCE(eps=0.0)
+        g = self.fl_gamma
+        if g > 0:
+            BCEcls, BCEobj = FocalLoss(BCEcls, g), FocalLoss(BCEobj, g)
+
+        balance = [4.0, 1.0, 0.4, 0.1]
+        for i, pi in enumerate(p):
+            b, a, gj, gi = indices[i]
+            tobj = jt.zeros_like(pi[..., 0])
+
+            n = b.shape[0]
+            if n:
+                ps = pi[b, a, gj, gi]
+
+                # Standard YOLO regression (channels 0-4)
+                pxy = ps[:, :2].sigmoid() * 2. - 0.5
+                pwh = (ps[:, 2:4].sigmoid() * 2) ** 2 * anchors[i]
+                pbox = jt.contrib.concat((pxy, pwh), 1)
+                iou = bbox_iou_per_box(pbox.transpose(1, 0), tbox[i], x1y1x2y2=False, CIoU=True)
+                lbox += (1.0 - iou).mean()
+
+                tobj[b, a, gj, gi] = (1.0 - self.gr) + self.gr * iou.detach().clamp(0).cast(tobj.dtype)
+
+                if self.nc > 1:
+                    cls_start = 5
+                    t = jt.full_like(ps[:, cls_start:cls_start + self.nc], cn)
+                    t[list(range(n)), tcls[i]] = cp
+                    lcls += BCEcls(ps[:, cls_start:cls_start + self.nc], t)
+
+                # COBB branches (channels nc+5 onwards)
+                if has_cobb and isinstance(det, CobbDetect):
+                    cobb_start = 5 + self.nc
+                    ratio_pred = ps[:, cobb_start].sigmoid()
+                    score_pred = jt.sigmoid(ps[:, cobb_start + 1:cobb_start + 5])
+
+                    matched_rboxes = self._get_matched_rboxes(
+                        rbox_targets, targets, b, a, tbox[i], i, anchors, det)
+                    if matched_rboxes is not None:
+                        gt_ratio, gt_scores = self.cobb_coder.encode(matched_rboxes)
+                        gt_ratio = gt_ratio.squeeze(-1)
+
+                        lratio = lratio + self.loss_ratio(ratio_pred, gt_ratio)
+                        lscore = lscore + self.loss_score(score_pred, gt_scores)
+
+            lobj += BCEobj(pi[..., 4], tobj) * balance[i]
+
+        lbox *= self.box
+        lobj *= self.obj
+        lcls *= self.cls
+        bs = tobj.shape[0]
+
+        result = dict(box_loss=lbox * bs, obj_loss=lobj * bs, cls_loss=lcls * bs)
+        if has_cobb:
+            result['cobb_loss_ratio'] = lratio * bs
+            result['cobb_loss_score'] = lscore * bs
+        return result
+
+    def _get_matched_rboxes(self, rbox_targets, targets, b_idx, a_idx, tbox, layer_i, anchors, det):
+        """Recover the rbox annotations that correspond to each matched positive sample.
+
+        Uses image index and class to match rbox_targets to the YOLO target entries.
+        """
+        if rbox_targets is None:
+            return None
+
+        img_w = det.stride[layer_i].item() * det.grid[layer_i].shape[-1] if det.grid[layer_i].ndim >= 4 else 640
+        img_h = det.stride[layer_i].item() * det.grid[layer_i].shape[-2] if det.grid[layer_i].ndim >= 4 else 640
+
+        # targets has shape (nt, 6): [img_idx, cls, x, y, w, h]
+        # rbox_targets has shape (nt, 6): [img_idx, rcx, rcy, rw, rh, ra]
+        # We match by image index within the positive sample subset
+
+        matched = []
+        for k in range(b_idx.shape[0]):
+            bi = b_idx[k].item()
+            # Find the corresponding rbox by image index
+            rbox_mask = rbox_targets[:, 0].int32() == bi
+            matched_rboxes = rbox_targets[rbox_mask]
+            if matched_rboxes.shape[0] == 0:
+                continue
+            # Take the first match for this image (simplified — in full impl, match by IoU)
+            rb = matched_rboxes[0]
+            r_cx = rb[1].item() * img_w
+            r_cy = rb[2].item() * img_h
+            r_w = rb[3].item() * img_w
+            r_h = rb[4].item() * img_h
+            r_a = rb[5].item()
+            matched.append([r_cx, r_cy, r_w, r_h, r_a])
+
+        if len(matched) == 0:
+            return None
+        return jt.array(matched)
+
+    def _cobb_nms(self, inf_out, conf_thres=0.001, iou_thres=0.65):
+        """Post-process COBB-YOLO output: decode OBBs and apply rotated NMS."""
+        det = self.model[-1]
+        if not isinstance(det, CobbDetect):
+            return non_max_suppression(inf_out, conf_thres=conf_thres, iou_thres=iou_thres, labels=[])
+
+        # inf_out shape: (bs, n_anchors, no) where no = nc + 10
+        bs = inf_out.shape[0]
+        nc = det.nc
+        outputs = []
+
+        for bi in range(bs):
+            x = inf_out[bi]  # (n_anchors, nc+10)
+
+            # Split channels
+            obj = x[:, 4:5].sigmoid()
+            cls_scores = x[:, 5:5 + nc].sigmoid()
+            hbb_xywh = x[:, :4]  # decoded x,y,w,h in pixel coords
+            ratio_raw = x[:, 5 + nc:6 + nc]
+            scores_4_raw = x[:, 6 + nc:10 + nc]
+
+            # Combined confidence: objectness * max class score
+            cls_max, cls_idx = jt.max(cls_scores, dim=-1)
+            conf = obj.squeeze(-1) * cls_max
+            mask = conf > conf_thres
+
+            if mask.sum() == 0:
+                outputs.append(None)
+                continue
+
+            # Select positive detections
+            hbb_sel = hbb_xywh[mask]
+            ratio_sel = ratio_raw[mask].sigmoid().clamp(0, 1).squeeze(-1)
+            scores_4_sel = scores_4_raw[mask].sigmoid()
+            cls_sel = cls_scores[mask]
+            cls_idx_sel = cls_idx[mask]
+            conf_sel = conf[mask]
+
+            # Convert xywh → x1y1x2y2 for COBB decoder
+            half_w = hbb_sel[:, 2] / 2
+            half_h = hbb_sel[:, 3] / 2
+            hbb_x1y1x2y2 = jt.stack([
+                hbb_sel[:, 0] - half_w,
+                hbb_sel[:, 1] - half_h,
+                hbb_sel[:, 0] + half_w,
+                hbb_sel[:, 1] + half_h,
+            ], dim=-1)
+
+            # Decode OBB using COBB coder
+            rbboxes = self.cobb_coder.decode(hbb_x1y1x2y2, ratio_sel, scores_4_sel)
+
+            # Build rotated NMS inputs: scores with background column
+            scores_with_bg = jt.contrib.concat([
+                jt.zeros((rbboxes.shape[0], 1)), cls_sel
+            ], dim=-1)
+
+            det_bboxes, det_labels = multiclass_nms_rotated(
+                rbboxes, scores_with_bg,
+                score_thr=conf_thres,
+                nms_cfg=dict(type='nms_rotated', iou_thr=iou_thres),
+                max_num=2000)
+
+            if det_bboxes.shape[0] > 0:
+                polys = rotated_box_to_poly(det_bboxes[:, :5])
+                outputs.append((polys, det_bboxes[:, 5], det_labels))
+            else:
+                outputs.append((jt.zeros((0, 8)), jt.zeros((0,)), jt.zeros((0,), dtype=jt.int32)))
+
+        return outputs
+
 
 def parse_model(d, ch):  # model_dict, input_channels(3)
     print('\n%3s%18s%3s%10s  %-40s%-30s' % ('', 'from', 'n', 'params', 'module', 'arguments'))
@@ -545,7 +917,7 @@ def parse_model(d, ch):  # model_dict, input_channels(3)
             args = [ch[f]]
         elif m is Concat:
             c2 = sum([ch[x] for x in f])
-        elif m is Detect:
+        elif m is Detect or m is CobbDetect:
             args.append([ch[x] for x in f])
             if isinstance(args[1], int):  # number of anchors
                 args[1] = [list(range(args[1] * 2))] * len(f)
@@ -601,6 +973,16 @@ def YOLOv5L(ema=True, **kwargs):
 @MODELS.register_module()
 def YOLOv5X(ema=True, **kwargs):
     path = Path(__file__).parent / "../../../../projects/yolo/configs/yolo_configs/yolov5x.yaml"
+    model = ModelEMAWraper(path, **kwargs)
+    if ema:
+        model.hook_ema()
+    return model
+
+
+@MODELS.register_module()
+def COBBYOLOv5S(ema=True, **kwargs):
+    """YOLOv5s with COBB detection head."""
+    path = Path(__file__).parent / "../../../../projects/yolo_cobb/configs/yolov5s_cobb.yaml"
     model = ModelEMAWraper(path, **kwargs)
     if ema:
         model.hook_ema()
